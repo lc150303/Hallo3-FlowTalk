@@ -2,70 +2,87 @@
 
 ## 1. 现有架构分析
 
-### 1.1 整体架构流程图
+### 1.1 整体架构流程图（各模态信号输入 DiT 前处理）
 
-```
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│                           Hallo3 现有模型架构                                      │
-└─────────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+graph LR
+    subgraph audio["音频处理链路"]
+        A1["Audio Input<br/>wav"] --> A2["人声分离"]
+        A2 --> A3["Wav2Vec2"]
+        A3 -->|"T,1,768"| A4["滑动窗口拼接"]
+        A4 -->|"T,5,768"| A5["AudioProjModel"]
+        A5 -->|"B,T,32,1024"| A6(("audio_context"))
+    end
 
-                              ┌──────────────┐
-                              │  Audio Input  │
-                              └──────┬───────┘
-                                     │
-                                     ▼
-                          ┌──────────────────────┐
-                          │  AudioProcessor       │
-                          │  (人声分离 + Wav2Vec)   │
-                          └──────────┬───────────┘
-                                     │ audio_emb: [B, T, 768]
-                                     ▼
-                          ┌──────────────────────┐
-                          │  AudioProjModel       │
-                          │  (Linear + Conv1d)    │
-                          └──────────┬───────────┘
-                                     │ audio_context: [B, T, 32, 1024]
-                                     ▼
-┌──────────────┐          ┌──────────────────────────────────────────────────────┐
-│  Text Input  │          │                    DiT Backbone                      │
-└──────┬───────┘          │                                                      │
-       │                  │  ┌────────────────────────────────────────────────┐  │
-       ▼                  │  │  Transformer Layer (×42)                       │  │
-┌──────────────┐          │  │                                                │  │
-│  T5 Encoder  │          │  │  ┌─────────────┐   ┌─────────────────────────┐│  │
-└──────┬───────┘          │  │  │ Self-Attn   │   │ Cross-Attn (Audio)      ││  │
-       │ text_emb         │  │  │ + RoPE      │   │ audio_input_layernorm   ││  │
-       │                  │  │  └─────────────┘   │ audio_attn              ││  │
-       ▼                  │  │                    └─────────────────────────┘│  │
-┌──────────────┐          │  │  ┌─────────────┐   ┌─────────────────────────┐│  │
-│ Image Input  │          │  │  │ MLP         │   │ Cross-Attn (Face)       ││  │
-│ (Ref + Mask) │          │  │  └─────────────┘   │ face_input_layernorm    ││  │
-└──────┬───────┘          │  │                    │ face_attn               ││  │
-       │                  │  │                    └─────────────────────────┘│  │
-       ▼                  │  └────────────────────────────────────────────────┘  │
-┌──────────────┐          │                                                      │
-│  VAE Encode  │          │  ┌────────────────────────────────────────────────┐  │
-└──────┬───────┘          │  │  RefNet (参考网络)                              │  │
-       │ latent           │  │  - 提取 ref_image 特征到 bank                   │  │
-       ▼                  │  │  - 每层输出存入 layer.bank                      │  │
-┌──────────────┐          │  └────────────────────────────────────────────────┘  │
-│ Concat +     │          │                                                      │
-│ Noise Input  │──────────│──────────────────────────────────────────────────────│
-│ (纯高斯噪声)  │          │                                                      │
-└──────────────┘          └──────────────────────────────────────────────────────┘
-                                                          │
-                                                          ▼
-                                                 ┌──────────────┐
-                                                 │  VAE Decode  │
-                                                 └──────┬───────┘
-                                                        │
-                                                        ▼
-                                                 ┌──────────────┐
-                                                 │ Video Output │
-                                                 └──────────────┘
+    subgraph text["文本处理链路"]
+        T1["Text Input"] --> T2["T5 Encoder"]
+        T2 -->|"226 tokens"| T3(("text_emb<br/>B,226,4096"))
+    end
+
+    subgraph image["图像处理链路"]
+        I1["Image Input"] --> I2["VAE Encode"]
+        I2 -->|"4x压缩"| I3["latent<br/>B,T,16,60,90"]
+        I3 --> I4["RefNet"]
+        I4 --> I5(("layer.bank"))
+        I3 -.->|"mask编码"| N2
+    end
+
+    subgraph noise["噪声输入"]
+        N1["randn"] --> N2["Concat"]
+        N2 --> N3(("noise_input<br/>B,T,32,60,90"))
+    end
+
+    subgraph dit["DiT Backbone"]
+        D{{"42层<br/>Transformer"}}
+    end
+
+    T3 -->|"Cross-Attn KV"| D
+    A6 -->|"Cross-Attn KV"| D
+    I5 -->|"bank特征"| D
+    N3 -->|"PatchEmbed"| D
+
+    D --> O1["latent"]
+    O1 --> O2["VAE Decode"]
+    O2 --> O3["Video Output"]
 ```
 
-### 1.2 关键代码引用
+### 1.2 DiT 内部单层结构（Transformer Layer ×42）
+
+```mermaid
+graph TD
+    IN(("hidden_states<br/>B,T×N,3072"))
+    T_EMB(("timestep<br/>B,512"))
+    REF(("ref_feat"))
+    FACE(("face_emb<br/>B×T,4,1024"))
+    AUDIO(("audio_context<br/>B×T,32,1024"))
+
+    IN --> LN1["LayerNorm"]
+    T_EMB --> ADALN["AdaLN<br/>Linear 512→12×3072"]
+    ADALN -->|"shift,scale"| LN1
+
+    LN1 --> CONCAT["拼接 text+img+ref"]
+    REF --> CONCAT
+    CONCAT --> SA["Self-Attention<br/>+ RoPE"]
+    SA -->|"× gate"| RES1(("residual"))
+
+    RES1 --> FLN["LayerNorm"]
+    FACE --> FCA["Cross-Attn Face<br/>Q=img, KV=face"]
+    FLN --> FCA
+    FCA --> RES2(("residual"))
+
+    RES2 --> ALN["LayerNorm"]
+    AUDIO --> ACA["Cross-Attn Audio<br/>Q=img, KV=audio"]
+    ALN --> ACA
+    ACA --> RES3(("residual"))
+
+    RES3 --> PLN["LayerNorm"]
+    ADALN -->|"shift,scale"| PLN
+    PLN --> MLP["MLP<br/>3072→12288→3072"]
+    ADALN -->|"gate"| MLP
+    MLP --> OUT(("output<br/>B,T×N,3072"))
+```
+
+### 1.3 关键代码引用
 
 | 模块 | 文件路径 | 关键类/函数 |
 |------|---------|------------|
@@ -76,7 +93,7 @@
 | 推理入口 | [sample_video.py](hallo3/hallo3/sample_video.py#L202-L451) | `sampling_main()` |
 | 模型配置 | [cogvideox_5b_i2v_s1.yaml](hallo3/configs/cogvideox_5b_i2v_s1.yaml) | `network_config.params.add_audio_module: False` |
 
-### 1.3 现有音频链路数据流
+### 1.4 现有音频链路数据流
 
 ```
 AudioProcessor.preprocess()

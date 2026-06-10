@@ -573,8 +573,8 @@ class AdaLNMixin(BaseMixin):
         kwargs['is_cross'] = False
         kwargs['is_face'] = False
         
-        # audio attn
-        if layer.add_audio_module: 
+        # audio attn (skip when using dmel noise-input mode)
+        if layer.add_audio_module and not kwargs.get("use_dmel_input", False):
             audio_attn_input = layer.audio_input_layernorm(img_hidden_states)  # vision (b,(t n),d)
             audio_attn_input = rearrange(audio_attn_input, "b (t n) d -> (b t) n d", t=video_length)
             kwargs['encoder_outputs'] = audio
@@ -649,6 +649,49 @@ class AdaLNMixin(BaseMixin):
 str_to_dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 
+class DmelProjection(nn.Module):
+    """
+    Project dMel audio features into the VAE latent space shape.
+
+    Maps dmel [T_audio, C_mel] → latent-compatible [B, T, C_latent, H, W]
+    via a full linear projection: Linear(C_mel → C_latent*H*W) → reshape.
+
+    Args:
+        dmel_channels (int): Number of mel filterbank channels (default: 80)
+        latent_channels (int): VAE latent channels (default: 16)
+        latent_height (int): VAE latent spatial height (default: 60)
+        latent_width (int): VAE latent spatial width (default: 90)
+    """
+    def __init__(
+        self,
+        dmel_channels: int = 80,
+        latent_channels: int = 16,
+        latent_height: int = 60,
+        latent_width: int = 90,
+    ):
+        super().__init__()
+        self.dmel_channels = dmel_channels
+        self.latent_channels = latent_channels
+        self.latent_height = latent_height
+        self.latent_width = latent_width
+        self.proj = nn.Linear(dmel_channels, latent_channels * latent_height * latent_width)
+
+    def forward(self, dmel_emb):
+        """
+        Args:
+            dmel_emb: [T, C_mel] or [B, T, C_mel]
+
+        Returns:
+            [B, T, C_latent, H, W]
+        """
+        if dmel_emb.dim() == 2:
+            dmel_emb = dmel_emb.unsqueeze(0)  # [1, T, C_mel]
+        b, t, c = dmel_emb.shape
+        x = self.proj(dmel_emb)  # [B, T, C_latent*H*W]
+        x = x.view(b, t, self.latent_channels, self.latent_height, self.latent_width)
+        return x
+
+
 class DiffusionTransformer(BaseModel):
     def __init__(
         self,
@@ -677,6 +720,8 @@ class DiffusionTransformer(BaseModel):
         use_RMSNorm=False,
         zero_init_y_embed=False,
         add_audio_module=True,
+        dmel_input=False,
+        dmel_config=None,
         **kwargs,
     ):
         self.latent_width = latent_width
@@ -703,6 +748,8 @@ class DiffusionTransformer(BaseModel):
         self.inner_hidden_size = hidden_size * 4
         self.zero_init_y_embed = zero_init_y_embed
         self.add_audio_module = add_audio_module
+        self.dmel_input = dmel_input
+        self.dmel_config = dmel_config or {}
         try:
             self.dtype = str_to_dtype[kwargs.pop("dtype")]
         except:
@@ -837,12 +884,34 @@ class DiffusionTransformer(BaseModel):
             lora_config = module_configs["lora_config"]
             self.add_mixin("lora", instantiate_from_config(lora_config, layer_num=self.num_layers), reinit=True)
 
+        if self.dmel_input:
+            self.dmel_proj = DmelProjection(
+                dmel_channels=self.dmel_config.get("n_filterbank", 80),
+                latent_channels=self.out_channels,
+                latent_height=self.latent_height,
+                latent_width=self.latent_width,
+            )
+
         return
 
     def forward(self, x, timesteps=None, context=None, y=None, **kwargs):
         b, t, d, h, w = x.shape
         if x.dtype != self.dtype:
             x = x.to(self.dtype)
+
+        # dMel noise-input mixing: blend dmel latent with noise based on timestep
+        if self.dmel_input and "dmel_emb" in kwargs and kwargs["dmel_emb"] is not None:
+            dmel_emb = kwargs["dmel_emb"].to(self.dtype)  # [B, T_audio, C_mel]
+            dmel_latent = self.dmel_proj(dmel_emb)  # [B, T, C, H, W]
+            # Interpolate temporal dim if needed
+            if dmel_latent.shape[1] != t:
+                dmel_latent = dmel_latent.permute(0, 2, 1, 3, 4)  # [B, C, T, H, W]
+                dmel_latent = F.interpolate(dmel_latent, size=(t, h, w), mode="trilinear", align_corners=False)
+                dmel_latent = dmel_latent.permute(0, 2, 1, 3, 4)  # [B, T, C, H, W]
+            # sigma schedule: t=0 → dmel, t=1 → noise
+            sigma = timesteps.float() / 1000.0  # normalize DDPM timesteps to [0, 1]
+            sigma = sigma.view(-1, 1, 1, 1, 1)  # [B, 1, 1, 1, 1]
+            x = sigma * x + (1 - sigma) * dmel_latent
 
         # This is not use in inference
         if "concat_images" in kwargs and kwargs["concat_images"] is not None:
@@ -870,14 +939,16 @@ class DiffusionTransformer(BaseModel):
         kwargs["encoder_outputs"] = context
         kwargs["text_length"] = context.shape[1]
         kwargs["video_length"] = t
-        
-        if self.add_audio_module:
+
+        if self.add_audio_module and not self.dmel_input:
             kwargs["audio_emb"] = kwargs["audio_emb"].to(self.dtype)
         else:
             kwargs["audio_emb"] = None
-            
+
         kwargs["face_emb"] = kwargs["face_emb"].to(self.dtype)
-        
+
+        # Pass dmel mode flag to layer_forward for audio cross-attn gating
+        kwargs["use_dmel_input"] = self.dmel_input
 
         kwargs["input_ids"] = kwargs["position_ids"] = kwargs["attention_mask"] = torch.ones((1, 1)).to(x.dtype)
         output = super().forward(**kwargs)[0]

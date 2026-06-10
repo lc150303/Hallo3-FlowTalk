@@ -26,6 +26,7 @@ import torchvision.transforms as transforms
 import torch.nn.functional as F
 
 from sgm.utils.audio_processor import AudioProcessor
+from sgm.utils.dmel_processor import DmelProcessor
 from sgm.utils.image_processor import ImageProcessor
 from icecream import ic
 from torchvision.utils import save_image
@@ -238,7 +239,18 @@ def sampling_main(args, model_cls):
                     os.path.basename(audio_separator_model_file),
                     os.path.join(".cache", "audio_preprocess")
                 )
-    
+
+    # Create DmelProcessor if dmel input mode is enabled
+    dmel_input = getattr(args.model_config, 'dmel_input', False)
+    dmel_processor = None
+    if dmel_input:
+        dmel_config = getattr(args.model_config, 'dmel_config', {})
+        dmel_processor = DmelProcessor(
+            n_filterbank=getattr(dmel_config, 'n_filterbank', 80),
+            n_bits=getattr(dmel_config, 'n_bits', 8),
+            device="cuda"
+        )
+
     image_processor = ImageProcessor(args.face_analysis_model_path)
 
     sample_func = model.sample
@@ -269,7 +281,12 @@ def sampling_main(args, model_cls):
             os.makedirs(save_path, exist_ok=True)
 
             audio_emb, length = audio_processor.preprocess(audio_path, L)
-            audio_emb = process_audio_emb(audio_emb) 
+            audio_emb = process_audio_emb(audio_emb)
+
+            # Extract dmel features if dmel input mode is enabled
+            dmel_emb = None
+            if dmel_processor is not None:
+                dmel_emb = dmel_processor.preprocess(audio_path, L, audio_separator=audio_processor.audio_separator) 
 
             face_emb, face_mask_path = image_processor.preprocess(image_path, save_path, 1.2)
             face_emb = face_emb.reshape(1, -1)
@@ -373,7 +390,19 @@ def sampling_main(args, model_cls):
                     audio_tensor = torch.cat([audio_tensor, padding], dim=0)
                 
                 audio_tensor = audio_tensor.unsqueeze(0).to(device=device, dtype=torch.bfloat16)
-                
+
+                # Prepare dmel tensor for this chunk
+                dmel_tensor = None
+                if dmel_emb is not None:
+                    chunk_start = t * (L - n_motion_frame)
+                    chunk_end = min((t + 1) * (L - n_motion_frame), dmel_emb.shape[0])
+                    dmel_chunk = dmel_emb[chunk_start:chunk_end]
+                    # Pad to match L frames
+                    if dmel_chunk.shape[0] < L:
+                        pad_size = L - dmel_chunk.shape[0]
+                        dmel_chunk = torch.cat([dmel_chunk, dmel_chunk[-1:].repeat(pad_size, 1)], dim=0)
+                    dmel_tensor = dmel_chunk.unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+
                 samples_z = sample_func(
                     c,
                     uc=uc,
@@ -381,7 +410,8 @@ def sampling_main(args, model_cls):
                     shape=(T, C, H // F, W // F),
                     audio_emb=audio_tensor,
                     ref_image=ref_image,
-                    face_emb=face_emb
+                    face_emb=face_emb,
+                    dmel_emb=dmel_tensor
                 )
 
                 samples_z = samples_z.permute(0, 2, 1, 3, 4).contiguous()

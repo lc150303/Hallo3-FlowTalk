@@ -6,12 +6,19 @@ model:
   noised_image_all_concat: false
   noised_image_dropout: 0.05
   not_trainable_prefixes: ['audio']
-  train_prefix: 
-    ref_model: 
+  train_prefix:
+    ref_model:
       - 'attention'
-    model: 
+    model:
       - 'face'
       - 'attention'
+      - 'dmel_proj'
+
+  # dMel noise-input mode
+  dmel_input: True
+  dmel_config:
+    n_filterbank: 80
+    n_bits: 8
 
   log_keys:
     - txt
@@ -189,9 +196,10 @@ model:
   loss_fn_config:
     target: sgm.modules.diffusionmodules.loss.VideoDiffusionLoss
     params:
-      batch2model_keys: 
+      batch2model_keys:
         - audio_emb
         - face_emb
+        - dmel_emb
       fixed_frames: 0
       offset_noise_level: 0
       sigma_sampler_config:

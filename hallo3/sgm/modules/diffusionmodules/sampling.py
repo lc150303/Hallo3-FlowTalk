@@ -502,9 +502,10 @@ class VideoDDIMSampler(BaseDiffusionSampler):
         return x, s_in, alpha_cumprod_sqrt, num_sigmas, cond, uc, timesteps
 
     def denoise(self, x, denoiser, alpha_cumprod_sqrt, cond, uc, timestep=None, idx=None, scale=None, scale_emb=None,
-                audio_emb=None, face_emb=None):
+                audio_emb=None, face_emb=None, dmel_emb=None):
         additional_model_inputs = {"audio_emb": audio_emb,
-                                   "face_emb": face_emb}
+                                   "face_emb": face_emb,
+                                   "dmel_emb": dmel_emb}
 
         if isinstance(scale, torch.Tensor) == False and scale == 1:
             additional_model_inputs["idx"] = x.new_ones([x.shape[0]]) * timestep
@@ -515,9 +516,12 @@ class VideoDDIMSampler(BaseDiffusionSampler):
             additional_model_inputs["idx"] = torch.cat([x.new_ones([x.shape[0]]) * timestep] * 2)
             uc_audio_emb = torch.zeros_like(audio_emb)
             additional_model_inputs["audio_emb"] = torch.cat([uc_audio_emb, audio_emb], dim=0)
-            
+
             # uc_face_emb = torch.zeros_like(face_emb)
             additional_model_inputs["face_emb"] = torch.cat([face_emb, face_emb], dim=0)
+
+            if dmel_emb is not None:
+                additional_model_inputs["dmel_emb"] = torch.cat([dmel_emb, dmel_emb], dim=0)
 
             denoised = denoiser(
                 *self.guider.prepare_inputs(x, alpha_cumprod_sqrt, cond, uc), **additional_model_inputs
@@ -626,11 +630,12 @@ class VPSDEDPMPP2MSampler(VideoDDIMSampler):
         scale=None,
         scale_emb=None,
         audio_emb=None,
-        face_emb=None
+        face_emb=None,
+        dmel_emb=None
     ):
         denoised = self.denoise(
             x, denoiser, alpha_cumprod_sqrt, cond, uc, timestep, idx, scale=scale, scale_emb=scale_emb,
-            audio_emb=audio_emb, face_emb=face_emb
+            audio_emb=audio_emb, face_emb=face_emb, dmel_emb=dmel_emb
         ).to(torch.float32)
         if idx == 1:
             return denoised, denoised
@@ -657,7 +662,7 @@ class VPSDEDPMPP2MSampler(VideoDDIMSampler):
         return x, denoised
 
     def __call__(self, denoiser, x, cond, uc=None, num_steps=None, scale=None, scale_emb=None,
-                 audio_emb=None, face_emb=None):
+                 audio_emb=None, face_emb=None, dmel_emb=None):
         x, s_in, alpha_cumprod_sqrt, num_sigmas, cond, uc, timesteps = self.prepare_sampling_loop(
             x, cond, uc, num_steps
         )
@@ -689,7 +694,8 @@ class VPSDEDPMPP2MSampler(VideoDDIMSampler):
                 scale=scale,
                 scale_emb=scale_emb,
                 audio_emb=audio_emb,
-                face_emb=face_emb
+                face_emb=face_emb,
+                dmel_emb=dmel_emb
             )
 
         if self.fixed_frames > 0:

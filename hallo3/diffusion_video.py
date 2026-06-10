@@ -113,6 +113,9 @@ class SATVideoDiffusionEngine(nn.Module):
             self.is_s1 = True
             self.ref_model_path = model_config.ref_net_path
 
+        # dMel input configuration
+        self.dmel_input = model_config.get("dmel_input", False)
+
     def disable_untrainable_params(self):
         if self.is_s1:
             args = argparse.Namespace()
@@ -236,7 +239,10 @@ class SATVideoDiffusionEngine(nn.Module):
         if random.random() < 0.05:
             mask_ref = torch.zeros_like(mask_ref)
         batch["mask_ref"] = mask_ref
-        
+
+        # dmel_emb is already in batch from dataloader (pre-extracted .npy)
+        # No additional processing needed here
+
         gc.collect()
         torch.cuda.empty_cache()
         loss, loss_dict = self(x, batch)
@@ -293,6 +299,7 @@ class SATVideoDiffusionEngine(nn.Module):
         audio_emb=None,
         ref_image=None,
         face_emb=None,
+        dmel_emb=None,
         **kwargs,
     ):
         randn = torch.randn(batch_size, *shape).to(torch.float32).to(self.device)
@@ -329,8 +336,8 @@ class SATVideoDiffusionEngine(nn.Module):
             self.model, input, sigma, c, concat_images=concat_images, **addtional_model_inputs
         )
 
-        samples = self.sampler(denoiser, randn, cond, uc=uc, scale=scale, scale_emb=scale_emb, 
-                               audio_emb=audio_emb, face_emb=face_emb)
+        samples = self.sampler(denoiser, randn, cond, uc=uc, scale=scale, scale_emb=scale_emb,
+                               audio_emb=audio_emb, face_emb=face_emb, dmel_emb=dmel_emb)
         samples = samples.to(self.dtype)
         return samples
 
