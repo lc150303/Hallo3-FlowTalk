@@ -419,3 +419,46 @@ model:
 | Flow Matching 训练不稳定 | 收敛困难 | 保留 DDPM 作为 baseline 对比 |
 | 旧链路回归问题 | 功能退化 | 完整的单元测试覆盖 |
 | 显存增加 | 训练/推理成本 | 梯度检查点 + 混合精度 |
+
+---
+
+## 7. 实施记录
+
+> **执行日期**: 2026-06-15
+> **状态**: 代码已写入，待运行验证
+
+### 7.1 已完成的 Step
+
+| Step | 内容 | 状态 |
+|------|------|------|
+| Step 1 | 集成 dMel 提取 | ✅ |
+| Step 2 | 新增 dMel 投影层 | ✅ |
+| Step 3 | 修改输入层 | ✅ |
+| Step 4 | 训练策略适配 | ⚠️ 部分（sigma schedule 已实现，velocity prediction loss 未实现） |
+| Step 5 | 保留旧链路 | ✅ |
+
+### 7.2 文件变更清单
+
+| 文件 | 变更类型 | 说明 |
+|------|---------|------|
+| `hallo3/sgm/utils/dmel_processor.py` | **新增** | `DmelProcessor` 类，封装 dMel 特征提取 |
+| `hallo3/dit_video_concat.py` | 修改 | 新增 `DmelProjection` 类；`DiffusionTransformer.__init__` 新增 `dmel_input/dmel_config` 参数；`_build_modules` 条件构建投影层；`forward` 实现 dMel 噪声混合（`sigma = t/1000`）；`AdaLNMixin.layer_forward` audio cross-attn 增加 `use_dmel_input` 判断 |
+| `hallo3/diffusion_video.py` | 修改 | `SATVideoDiffusionEngine.__init__` 读取 `dmel_input` 配置；`sample()` 新增 `dmel_emb` 参数 |
+| `hallo3/sgm/modules/diffusionmodules/sampling.py` | 修改 | `VideoDDIMSampler.denoise()` / `VPSDEDPMPP2MSampler.sampler_step()` / `__call__()` 透传 `dmel_emb` |
+| `hallo3/sample_video.py` | 修改 | 推理入口创建 `DmelProcessor`，提取 dmel 特征并传递给 `sample_func` |
+| `configs/cogvideox_5b_i2v_s1.yaml` | 修改 | 新增 `dmel_input: True`、`dmel_config`；`batch2model_keys` 添加 `dmel_emb`；`train_prefix.model` 添加 `dmel_proj` |
+
+### 7.3 实现细节与 plan 差异
+
+1. **sigma schedule**: 使用 `sigma = timesteps / 1000`（DDPM 离散 timestep 归一化到 [0,1]），而非 plan 中描述的 Flow Matching 连续 `t ~ U(0,1)`。原因是现有 sampler/loss 体系基于 DDPM，完全切换需重写 sampler。
+2. **velocity prediction loss**: 未实现。当前仍使用原有 DDPM loss（预测噪声 ε），仅在输入端混合 dMel。如需完整 Flow Matching，后续需修改 `VideoDiffusionLoss`。
+3. **dmel_proj 可训练**: 通过 `train_prefix.model: ['dmel_proj']` 显式声明；`not_trainable_prefixes: ['audio']` 不包含 `dmel_proj`，故默认也可训练。
+4. **`DmelProcessor` 路径**: 通过 `sys.path.insert` 添加 `dmel/` 目录，而非 pip install。
+
+### 7.4 待验证项
+
+- [ ] `DmelProcessor.preprocess()` 输出形状和数值范围是否正确
+- [ ] 推理时 `dmel_emb` 经 `DmelProjection` 后与 latent 空间维度匹配
+- [ ] CFG 模式下 `dmel_emb` 的 duplication（`[uc, c]`）是否正确
+- [ ] dmel 模式下 audio cross-attn 确实被跳过
+- [ ] 旧链路（`dmel_input: False, add_audio_module: True`）回归测试
